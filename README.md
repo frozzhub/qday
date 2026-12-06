@@ -1,5 +1,7 @@
 # qday
 
+![qday: see what a quantum computer could take from any Solana address](brand/social.png)
+
 Shows what a quantum attacker could take from a Solana account, and proves each theft in a local fork.
 
 qday simulates Q-Day, the day ed25519 signatures can be forged. It reads accounts from public RPC (reads only), loads them into an in-process [LiteSVM](https://github.com/LiteSVM/litesvm), and tries the theft that an ed25519 key would allow: moving SOL, moving tokens, minting, freezing, taking over a program's upgrade authority. Nothing is sent to any cluster, and no key is needed.
@@ -20,9 +22,12 @@ The exit code is 1 if anything is EXPOSED, so it can gate CI.
 ## Run
 
 ```
-cargo run -- demo
-cargo run -- scan <ADDRESS>... [--cluster mainnet|devnet | --rpc URL] [--json]
+cargo install --git https://github.com/frozzhub/qday
+qday demo
+qday scan <ADDRESS>... [--cluster mainnet|devnet | --rpc URL] [--json]
 ```
+
+From a clone, `cargo run -- demo` works the same.
 
 Public RPC rate-limits. Pass `--rpc` with your own endpoint if it does.
 
