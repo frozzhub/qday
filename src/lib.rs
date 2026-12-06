@@ -1,10 +1,13 @@
 //! qday: simulate Q-Day (ed25519 broken) against Solana accounts, in a local LiteSVM fork.
-//! Read-only: the only RPC call is `getMultipleAccounts`, and no transaction is ever sent to a cluster.
+//! `scan`, `demo` and `harden` only read. The one write path is `protect::run` with `--send`, in src/protect.rs.
 pub mod attack;
 pub mod classify;
 pub mod demo;
 pub mod fork;
+pub mod protect;
+pub mod rotor;
 pub mod rpc;
+pub mod rules;
 
 use classify::*;
 use litesvm::LiteSVM;

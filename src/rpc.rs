@@ -42,7 +42,9 @@ fn post(url: &str, body: &Value) -> Result<Value, String> {
                 sleep(Duration::from_secs(wait));
                 wait *= 2;
             }
-            Err(e) => return Err(format!("RPC request failed: {e}")),
+            // Never format the ureq error itself: it carries the URL, which may hold an API key.
+            Err(ureq::Error::Status(code, _)) => return Err(format!("RPC request failed: HTTP {code}")),
+            Err(e) => return Err(format!("RPC request failed: {}", e.kind())),
         }
     }
     Err("RPC rate limited".into())

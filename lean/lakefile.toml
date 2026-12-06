@@ -1,0 +1,9 @@
+name = "qday"
+defaultTargets = ["qday-lean", "Qday"]
+
+[[lean_lib]]
+name = "Qday"
+
+[[lean_exe]]
+name = "qday-lean"
+root = "Main"

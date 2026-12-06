@@ -2,6 +2,7 @@
 //! A verdict of EXPOSED is only returned after the state change is read back and checked.
 use crate::classify::*;
 use crate::fork::Fork;
+use crate::rules::{self, plan, Addr, Facts, Planned, Slot};
 use litesvm::LiteSVM;
 use solana_account::Account;
 use solana_address::Address;
@@ -25,6 +26,8 @@ pub fn scan_account(base: &LiteSVM, address: &Address) -> Finding {
         token(&mut f, address, &acc)
     } else if acc.owner == LOADER_V3 && programdata_of(&acc.data).is_some() {
         program(&mut f, address, &acc)
+    } else if let Some(found) = crate::rotor::finding(address, &acc) {
+        Ok(found)
     } else {
         Ok(unknown(address, "other", format!("unrecognised account (owner {}, {} bytes); not analysed", acc.owner, acc.data.len())))
     };
@@ -39,11 +42,10 @@ fn found(address: &Address, kind: &'static str, verdict: Verdict, detail: String
 }
 
 fn system(f: &mut Fork, a: &Address, acc: &Account) -> Result<Finding, String> {
-    if let Some(why) = unsignable_reason(a) {
-        return Ok(found(a, "system account", Verdict::Indirect, format!("address {why}"), vec![]));
-    }
-    if !acc.data.is_empty() {
-        return Ok(unknown(a, "system account", format!("holds {} bytes of data (nonce account?); a plain transfer cannot move it, not analysed", acc.data.len())));
+    match plan(&Facts::Wallet { addr: addr_class(a), has_data: !acc.data.is_empty() }) {
+        Planned::Attack(_) => {}
+        Planned::Indirect => return Ok(found(a, "system account", Verdict::Indirect, format!("address {}", unsignable_reason(a).unwrap_or("cannot sign")), vec![])),
+        _ => return Ok(unknown(a, "system account", format!("holds {} bytes of data (nonce account?); a plain transfer cannot move it, not analysed", acc.data.len()))),
     }
     let attacker = f.attacker.pubkey();
     let before = f.svm.get_balance(&attacker).unwrap_or(0);
@@ -98,29 +100,31 @@ fn token_account(f: &mut Fork, a: &Address, acc: &Account, t: TokenAccount) -> R
     let owner_route = metas(&f.svm, &t.owner, "owner", &prog);
     if t.frozen || t.amount == 0 {
         let why = if t.frozen { "frozen" } else { "empty" };
-        return Ok(match owner_route {
-            Err(s) => found(a, "token account", Verdict::Indirect, s, vec![]),
-            Ok(_) => unknown(a, "token account", format!("owned by on-curve key {} but {why}; nothing to take in the fork", t.owner)),
+        return Ok(match (plan(&Facts::TokenInactive { owner: class(&f.svm, &t.owner, &prog) }), owner_route) {
+            (Planned::Indirect, Err(s)) => found(a, "token account", Verdict::Indirect, s, vec![]),
+            _ => unknown(a, "token account", format!("owned by on-curve key {} but {why}; nothing to take in the fork", t.owner)),
         });
     }
     let mint_acc = f.svm.get_account(&t.mint).ok_or("mint account not loaded in the fork")?;
     let mint = parse_mint(&mint_acc.data).ok_or("could not read the mint")?;
     // Every route to the funds: owner, delegate, close authority (wrapped SOL), permanent delegate.
     let mut routes = vec![(Route::Transfer(t.amount), owner_route)];
+    let mut who = vec![t.owner];
     let mut absent = vec![];
     match t.delegate {
-        Some(d) if t.delegated_amount > 0 => routes.push((Route::Transfer(t.amount.min(t.delegated_amount)), metas(&f.svm, &d, "delegate key", &prog))),
+        Some(d) if t.delegated_amount > 0 => { who.push(d); routes.push((Route::Transfer(t.amount.min(t.delegated_amount)), metas(&f.svm, &d, "delegate key", &prog))) }
         _ => absent.push("no active delegate"),
     }
     match (t.is_native, t.close_authority) {
-        (true, Some(c)) => routes.push((Route::Close, metas(&f.svm, &c, "close authority", &prog))),
+        (true, Some(c)) => { who.push(c); routes.push((Route::Close, metas(&f.svm, &c, "close authority", &prog))) }
         (true, None) => absent.push("no close authority"),
         _ => absent.push("close authority only matters for wrapped SOL"),
     }
     match mint.permanent_delegate {
-        Some(p) => routes.push((Route::Transfer(t.amount), metas(&f.svm, &p, "mint's permanent delegate", &prog))),
+        Some(p) => { who.push(p); routes.push((Route::Transfer(t.amount), metas(&f.svm, &p, "mint's permanent delegate", &prog))) }
         None => absent.push("mint has no permanent delegate"),
     }
+    let planned = plan(&Facts::TokenActive { routes: who.iter().map(|w| class(&f.svm, w, &prog)).collect() });
     let checked = routes.len();
     let (mut indirect, mut unknown_notes) = (vec![], vec![]);
     for (route, auth) in routes {
@@ -141,7 +145,7 @@ fn token_account(f: &mut Fork, a: &Address, acc: &Account, t: TokenAccount) -> R
         }
     }
     let detail = format!("{}. Routes checked: owner, delegate, close authority, permanent delegate ({checked} present; {})", indirect.iter().chain(&unknown_notes).cloned().collect::<Vec<_>>().join("; "), absent.join(", "));
-    Ok(if unknown_notes.is_empty() { found(a, "token account", Verdict::Indirect, detail, vec![]) } else { unknown(a, "token account", detail) })
+    Ok(if planned == Planned::Indirect { found(a, "token account", Verdict::Indirect, detail, vec![]) } else { unknown(a, "token account", detail) })
 }
 
 fn transfer_route(f: &mut Fork, a: &Address, acc: &Account, t: &TokenAccount, decimals: u8, auth: Vec<AccountMeta>, amt: u64) -> Result<Vec<String>, String> {
@@ -235,14 +239,13 @@ fn mint(f: &mut Fork, a: &Address, acc: &Account, m: Mint) -> Result<Finding, St
     }
     let all: Vec<String> = exposed.iter().chain(&indirect).chain(&unknown_notes).cloned().collect();
     let joined = all.join("; ");
-    Ok(if !exposed.is_empty() {
-        found(a, "mint", Verdict::Exposed, joined, proof)
-    } else if !unknown_notes.is_empty() {
-        unknown(a, "mint", joined)
-    } else if !indirect.is_empty() {
-        found(a, "mint", Verdict::Indirect, format!("{joined}. No private key; as safe as the program that controls it."), vec![])
-    } else {
-        found(a, "mint", Verdict::Safe, "supply fixed: no mint authority and no freeze authority. Not covered: token metadata, holders' own wallet keys, or any program that pays out this token.".into(), vec![])
+    let opt = |x: Option<Address>| x.map_or(Addr::Absent, |x| class(&f.svm, &x, &acc.owner));
+    let planned = plan(&Facts::Mint { mint_auth: opt(m.mint_authority), freeze_auth: opt(m.freeze_authority), permanent_delegate: m.permanent_delegate.is_some(), other_ext: !others.is_empty() });
+    Ok(match planned {
+        Planned::Attack(_) if !exposed.is_empty() => found(a, "mint", Verdict::Exposed, joined, proof),
+        Planned::Attack(_) | Planned::Unknown => unknown(a, "mint", joined),
+        Planned::Indirect => found(a, "mint", Verdict::Indirect, format!("{joined}. No private key; as safe as the program that controls it."), vec![]),
+        Planned::Safe => found(a, "mint", Verdict::Safe, "supply fixed: no mint authority and no freeze authority. Not covered: token metadata, holders' own wallet keys, or any program that pays out this token.".into(), vec![])
     })
 }
 
@@ -254,10 +257,11 @@ fn program(f: &mut Fork, a: &Address, acc: &Account) -> Result<Finding, String> 
     let Some(auth) = upgrade_authority(&pd.data) else {
         return Ok(unknown(a, "program", format!("{pd_addr} is not a programdata account; not analysed")));
     };
-    let Some(auth) = auth else {
+    let planned = plan(&Facts::Program { authority: auth.map_or(Addr::Absent, |x| addr_class(&x)) });
+    let Some(auth) = auth.filter(|_| planned != Planned::Safe) else {
         return Ok(found(a, "upgradeable program", Verdict::Safe, "upgrade authority removed: code can't change. Not covered: the program's own instructions may still trust ed25519 admin keys stored in its accounts, and it is only as safe as its logic.".into(), vec![]));
     };
-    if let Some(why) = unsignable_reason(&auth) {
+    if let (Planned::Indirect, Some(why)) = (planned, unsignable_reason(&auth)) {
         return Ok(found(a, "upgradeable program", Verdict::Indirect, format!("upgrade authority {auth} {why}. Whatever controls it (e.g. a multisig vault) is not resolved."), vec![]));
     }
     let attacker = f.attacker.pubkey();
@@ -293,6 +297,23 @@ fn control(svm: &LiteSVM, a: &Address, token_prog: Option<&Address>) -> Ctrl {
     unsignable_reason(a).map_or(Ctrl::Key(*a), Ctrl::No)
 }
 
+fn slot(a: &Address) -> Slot {
+    match addr_class(a) {
+        Addr::OnCurve => Slot::OnCurve,
+        Addr::Unsignable => Slot::Unsignable,
+        _ => Slot::OffCurve,
+    }
+}
+
+/// The rules.rs class of an authority address, multisigs resolved like `control`.
+fn class(svm: &LiteSVM, a: &Address, token_prog: &Address) -> Addr {
+    match control(svm, a, Some(token_prog)) {
+        Ctrl::Key(_) => Addr::OnCurve,
+        Ctrl::No(_) => addr_class(a),
+        Ctrl::Multi { m, members, .. } => Addr::Multisig { m, slots: members.iter().map(|x| slot(x)).collect() },
+    }
+}
+
 /// Account metas that make the token program see this authority as signed, plus a
 /// description. Err = no forgeable path, with the wording to report (INDIRECT).
 fn metas(svm: &LiteSVM, a: &Address, role: &str, prog: &Address) -> Result<(Vec<AccountMeta>, String), String> {
@@ -302,7 +323,7 @@ fn metas(svm: &LiteSVM, a: &Address, role: &str, prog: &Address) -> Result<(Vec<
         Ctrl::Multi { addr, m, members } => {
             // The token program counts a signer once per matching slot, so count slots.
             let slots = members.iter().filter(|x| unsignable_reason(x).is_none()).count();
-            if m == 0 || slots < m {
+            if !rules::attackable(&Addr::Multisig { m, slots: members.iter().map(|x| slot(x)).collect() }) {
                 let off: Vec<_> = members.iter().filter(|x| unsignable_reason(x).is_some()).map(|x| x.to_string()).collect();
                 return Err(format!("{role} {addr} is a {m}-of-{} multisig with only {slots} on-curve member slots; unsignable members: {}. Members not otherwise resolved", members.len(), off.join(", ")));
             }

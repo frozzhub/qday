@@ -1,4 +1,5 @@
 //! Verdicts and the byte layouts we read (SPL Token / Token-2022 base layouts, loader-v3 state).
+use crate::rules::Addr;
 use solana_address::Address;
 
 pub const SYSTEM: Address = Address::from_str_const("11111111111111111111111111111111");
@@ -116,10 +117,19 @@ pub fn upgrade_authority(d: &[u8]) -> Option<Option<Address>> {
 /// have no private key. Small-order points are on the curve but Solana verifies with
 /// verify_strict, which rejects them, so no signature (forged or quantum) is ever valid.
 pub fn unsignable_reason(a: &Address) -> Option<&'static str> {
+    match addr_class(a) {
+        Addr::OffCurve => Some("is off-curve: no private key (likely a PDA). As safe as the program that signs for it"),
+        Addr::Unsignable => Some("is a small-order point (burn / unsignable): no signature can ever verify for it"),
+        _ => None,
+    }
+}
+
+/// The class of a plain address (never Absent or Multisig).
+pub fn addr_class(a: &Address) -> Addr {
     use curve25519_dalek::edwards::CompressedEdwardsY;
     match CompressedEdwardsY(a.to_bytes()).decompress() {
-        None => Some("is off-curve: no private key (likely a PDA). As safe as the program that signs for it"),
-        Some(p) if p.is_small_order() => Some("is a small-order point (burn / unsignable): no signature can ever verify for it"),
-        Some(_) => None,
+        None => Addr::OffCurve,
+        Some(p) if p.is_small_order() => Addr::Unsignable,
+        Some(_) => Addr::OnCurve,
     }
 }

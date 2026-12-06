@@ -19,3 +19,7 @@ ureq = { version = "2", features = ["json"] }
 serde_json = "1"
 base64 = "0.22"
 curve25519-dalek = "4"
+
+[dev-dependencies]
+# WOTS signing in tests/protect.rs (Rotor verifies with SHA-256)
+sha2 = "0.10"

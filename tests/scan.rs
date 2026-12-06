@@ -158,7 +158,12 @@ fn source_has_no_write_rpc() {
             } else {
                 let text = std::fs::read_to_string(&path).unwrap();
                 // built from parts so this file does not match itself
-                for bad in ["send".to_string() + "Transaction", "request".to_string() + "Airdrop"] {
+                let send = "send".to_string() + "Transaction";
+                for bad in [send.clone(), "request".to_string() + "Airdrop"] {
+                    // `qday protect --send` is the one write path, and it lives in src/protect.rs only
+                    if bad == send && path == std::path::Path::new("src").join("protect.rs") {
+                        continue;
+                    }
                     if text.contains(&bad) {
                         hits.push(format!("{} in {}", bad, path.display()));
                     }
